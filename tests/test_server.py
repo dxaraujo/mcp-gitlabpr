@@ -198,3 +198,69 @@ def test_url_projeto_recusada(fake):
             server.gitlab_listar_mrs(url_projeto=url)
     with pytest.raises(ValueError, match="branch de origem"):
         server.gitlab_criar_mr("t", "dev", url_projeto="https://gitlab.test/g/p")
+
+
+def test_aprovacao_pela_api(fake):
+    base = f"{API}/projects/g%2Fp/merge_requests/7"
+    fake.routes[("GET", base)] = (200, MR)
+    fake.routes[("GET", base + "/approvals")] = (200, {"approved_by": [{"user": {"username": "ana"}},
+                                                                       {"user": {"username": "joao"}}]})
+    out = server.gitlab_obter_mr(7, aprovacao=True)["aprovacao"]
+    assert out == {"fonte": "api", "aprovado_por": [{"usuario": "ana", "em": None}], "por_outra_pessoa": True}
+    assert "aprovacao" not in server.gitlab_obter_mr(7)
+
+
+def test_aprovacao_pela_reacao_na_ce_antiga(fake):
+    """Sem `/approvals` (404 na CE 10.x), vale o 👍 no MR; o do autor não conta."""
+    base = f"{API}/projects/g%2Fp/merge_requests/7"
+    fake.routes[("GET", base)] = (200, MR)
+    fake.routes[("GET", base + "/award_emoji")] = (200, [
+        {"name": "thumbsup", "user": {"username": "joao"}, "created_at": "2026-12-09T10:00:00Z"},
+        {"name": "thumbsup", "user": {"username": "ana"}, "created_at": "2026-12-09T11:00:00Z"},
+        {"name": "tada", "user": {"username": "bia"}, "created_at": "2026-12-09T12:00:00Z"}])
+    out = server.gitlab_obter_mr(7, aprovacao=True)["aprovacao"]
+    assert out == {"fonte": "reacao", "aprovado_por": [{"usuario": "ana", "em": "2026-12-09T11:00:00Z"}],
+                   "por_outra_pessoa": True}
+    fake.routes[("GET", base + "/award_emoji")] = (200, [{"name": "thumbsup", "user": {"username": "joao"}}])
+    out = server.gitlab_obter_mr(7, aprovacao=True)["aprovacao"]
+    assert out["aprovado_por"] == [] and out["por_outra_pessoa"] is False
+    fake.routes[("GET", base + "/approvals")] = (500, {"message": "erro"})
+    with pytest.raises(RuntimeError, match="500"):
+        server.gitlab_obter_mr(7, aprovacao=True)
+
+
+def _n(id, autor, texto, **extra):
+    return {"id": id, "author": {"username": autor}, "body": texto, "created_at": "2026-12-09T10:00:00Z", "system": False} | extra
+
+
+def test_comentarios(fake):
+    base = f"{API}/projects/g%2Fp/merge_requests/7"
+    fake.routes[("GET", base + "/discussions")] = (200, [
+        {"id": "a1", "notes": [
+            _n(1, "ana", "x" * 2500, resolvable=True, resolved=False, position={"new_path": "src/A.java", "new_line": 27}),
+            _n(2, "joao", "corrigido", resolvable=True, resolved=False)]},
+        {"id": "b2", "notes": [_n(3, "ana", "ok", resolvable=True, resolved=True, resolved_by={"username": "joao"},
+                                  position={"old_path": "src/B.java", "old_line": 4, "new_line": None})]},
+        {"id": "c3", "notes": [_n(4, "bia", "comentário solto", resolvable=False)]},
+        {"id": "d4", "notes": [_n(5, "joao", "added 2 commits", system=True)]}], {"X-Next-Page": "2"})
+    out = server.gitlab_comentarios_mr(7, limite=500)
+    assert "per_page=100" in fake.calls[-1].url and out["proxima_pagina"] == 2 and out["sem_conversas"] is False
+    assert [c["id"] for c in out["conversas"]] == ["a1", "b2", "c3"] and out["abertas"] == 1
+    a, b, c = out["conversas"]
+    assert (a["resolvida"], a["arquivo"], a["linha"]) == (False, "src/A.java", 27)
+    assert len(a["notas"][0]["texto"]) == 2000 and a["notas"][0]["texto_cortado"] and a["notas"][1]["autor"] == "joao"
+    assert (b["resolvida"], b["resolvida_por"], b["arquivo"], b["linha"]) == (True, "joao", "src/B.java", 4)
+    assert c["resolvida"] is None and c["arquivo"] is None
+    assert [c["id"] for c in server.gitlab_comentarios_mr(7, so_abertas=True)["conversas"]] == ["a1"]
+    assert [c["id"] for c in server.gitlab_comentarios_mr(7, autor="bia")["conversas"]] == ["c3"]
+    assert [c["id"] for c in server.gitlab_comentarios_mr(7, sistema=True)["conversas"]] == ["a1", "b2", "c3", "d4"]
+
+
+def test_comentarios_sem_conversas(fake):
+    """GitLab anterior à 10.6: sem `/discussions`, vêm as notas soltas."""
+    base = f"{API}/projects/g%2Fp/merge_requests/7"
+    fake.routes[("GET", base + "/notes")] = (200, [_n(1, "ana", "falta teste"), _n(2, "joao", "closed", system=True)])
+    out = server.gitlab_comentarios_mr(7)
+    assert out["sem_conversas"] is True and out["abertas"] == 0
+    assert [(c["resolvida"], c["notas"][0]["texto"]) for c in out["conversas"]] == [(None, "falta teste")]
+    assert "sort=asc" in fake.calls[-1].url

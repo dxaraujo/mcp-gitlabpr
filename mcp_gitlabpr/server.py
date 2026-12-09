@@ -1,4 +1,4 @@
-"""Servidor MCP para merge requests do GitLab: listar, obter (com diffs), criar e mesclar.
+"""Servidor MCP para merge requests do GitLab: listar, obter (com diffs e aprovação), ler as conversas, criar e mesclar.
 
 API REST v4 com personal access token (header PRIVATE-TOKEN, escopo `api`). Só usa parâmetros que já existem na
 GitLab CE 10.8: autor e responsável vão por id (`author_username` é de versões novas), resolvidos por username.
@@ -32,7 +32,10 @@ mcp = MCPServer(
         "(ex.: https://gitlab/grupo/projeto) e informe-a em `url_projeto`; nunca a deduza nem a invente. `iid` é o "
         "número do MR dentro do projeto (o !123 "
         "da tela). Autor e responsável são usernames. Liste com gitlab_listar_mrs, detalhe (e veja os diffs) com "
-        "gitlab_obter_mr, crie com gitlab_criar_mr e faça o merge com gitlab_mesclar_mr."
+        "gitlab_obter_mr, crie com gitlab_criar_mr e faça o merge com gitlab_mesclar_mr. Comentários do revisor: "
+        "gitlab_comentarios_mr (so_abertas=True traz só o que falta resolver, com arquivo e linha). Quem aprovou: "
+        "gitlab_obter_mr com aprovacao=True; diga sempre a `fonte` (api = aprovação do GitLab; reacao = 👍 no MR, a "
+        "convenção em GitLab sem aprovação) e nunca afirme aprovação com `aprovado_por` vazio."
     ),
 )
 
@@ -40,6 +43,8 @@ EXPECTED = (RuntimeError, OSError, LookupError, ValueError)
 TIMEOUT = 60
 LIMITE_TETO = 100
 DIFF_MAX = 4000
+NOTA_MAX = 2000
+APROVA = ("thumbsup", "+1")
 ESTADOS = ("opened", "closed", "merged", "all")
 
 
@@ -196,6 +201,43 @@ def _resumo(mr: dict) -> dict:
     }
 
 
+def _aprovacao(base: str, autor: str | None) -> dict:
+    """Quem aprovou o MR. GitLab com aprovação (EE, ou CE 13+): `/approvals`. Sem ela (a CE 10.x responde 404): o 👍
+    dado no MR, que é a convenção do time. O 👍 do próprio autor não conta."""
+    s = get_session()
+    try:
+        ap = s.request("GET", base + "/approvals").json()
+        fonte, quem = "api", [{"usuario": _login(a.get("user")), "em": None} for a in ap.get("approved_by") or []]
+    except RuntimeError as exc:
+        if "HTTP 404" not in str(exc):
+            raise
+        emojis = s.request("GET", base + "/award_emoji", params={"per_page": LIMITE_TETO}).json()
+        fonte, quem = "reacao", [{"usuario": _login(e.get("user")), "em": e.get("created_at")}
+                                 for e in emojis if e.get("name") in APROVA]
+    outros = [q for q in quem if q["usuario"] and q["usuario"] != autor]
+    return {"fonte": fonte, "aprovado_por": outros, "por_outra_pessoa": bool(outros)}
+
+
+def _nota(n: dict) -> dict:
+    texto = n.get("body") or ""
+    return {"id": n.get("id"), "autor": _login(n.get("author")), "em": n.get("created_at"), "sistema": bool(n.get("system")),
+            "texto": texto[:NOTA_MAX], "texto_cortado": len(texto) > NOTA_MAX}
+
+
+def _conversa(d: dict) -> dict:
+    notas = d.get("notes") or []
+    pos = next((n["position"] for n in notas if n.get("position")), None) or {}
+    resolviveis = [n for n in notas if n.get("resolvable")]
+    return {
+        "id": d.get("id"),
+        "resolvida": all(n.get("resolved") for n in resolviveis) if resolviveis else None,
+        "resolvida_por": next((_login(n.get("resolved_by")) for n in resolviveis if n.get("resolved_by")), None),
+        "arquivo": pos.get("new_path") or pos.get("old_path"),
+        "linha": pos.get("new_line") or pos.get("old_line"),
+        "notas": [_nota(n) for n in notas],
+    }
+
+
 # ---------------------------------------------------------------- tools
 
 @tool
@@ -233,9 +275,13 @@ def gitlab_listar_mrs(pasta: str | None = None, url_projeto: str | None = None, 
 
 
 @tool
-def gitlab_obter_mr(iid: int, pasta: str | None = None, url_projeto: str | None = None, diffs: bool = False) -> dict:
+def gitlab_obter_mr(iid: int, pasta: str | None = None, url_projeto: str | None = None, diffs: bool = False,
+                    aprovacao: bool = False) -> dict:
     """Detalhes de um merge request do projeto do repositório git em `pasta` (descrição, labels, merge).
-    Com diffs=True, inclui os arquivos alterados e o diff de cada um (cortado em 4000 caracteres)."""
+    Com diffs=True, inclui os arquivos alterados e o diff de cada um (cortado em 4000 caracteres).
+    Com aprovacao=True, inclui `aprovacao`: {fonte, aprovado_por: [{usuario, em}], por_outra_pessoa}. fonte `api` é a
+    aprovação do GitLab; `reacao` é o 👍 dado no MR, usado quando o GitLab não tem aprovação (CE 10.x). O 👍 do
+    próprio autor não conta. `em` só vem na reação: compare com `atualizado_em` para saber se houve commit depois."""
     base = f"/projects/{_projeto(pasta, url_projeto)}/merge_requests/{int(iid)}"
     mr = get_session().request("GET", base + ("/changes" if diffs else "")).json()
     out = _resumo(mr) | {
@@ -256,7 +302,49 @@ def gitlab_obter_mr(iid: int, pasta: str | None = None, url_projeto: str | None 
             "diff": c.get("diff", "")[:DIFF_MAX],
             "diff_cortado": len(c.get("diff", "")) > DIFF_MAX,
         } for c in mr.get("changes", [])]
+    if aprovacao:
+        out["aprovacao"] = _aprovacao(base, out["autor"])
     return out
+
+
+@tool
+def gitlab_comentarios_mr(iid: int, pasta: str | None = None, url_projeto: str | None = None, so_abertas: bool = False,
+                          autor: str | None = None, sistema: bool = False, limite: int = 50, pagina: int = 1) -> dict:
+    """Conversas (comentários) de um merge request do projeto do repositório git em `pasta`, da mais antiga para a
+    mais nova. Cada conversa traz `resolvida` (None quando não é de resolver), `arquivo` e `linha` quando o comentário
+    foi feito no diff, e as notas (autor, data, texto cortado em 2000 caracteres).
+
+    so_abertas: só as conversas que ainda pedem resolução. autor: só as conversas com nota desse username.
+    sistema: inclui as notas do próprio GitLab (commits adicionados, mudança de título); o padrão as esconde.
+    limite ≤ 100 conversas por página; os filtros valem dentro da página.
+    GitLab anterior à 10.6 não tem conversas: aí vêm os comentários soltos, sem resolução, arquivo nem linha
+    (`sem_conversas: true`)."""
+    base = f"/projects/{_projeto(pasta, url_projeto)}/merge_requests/{int(iid)}"
+    params = {"per_page": max(1, min(limite, LIMITE_TETO)), "page": max(1, pagina)}
+    s, sem_conversas = get_session(), False
+    try:
+        resp = s.request("GET", base + "/discussions", params=params)
+        conversas = [_conversa(d) for d in resp.json()]
+    except RuntimeError as exc:
+        if "HTTP 404" not in str(exc):
+            raise
+        resp = s.request("GET", base + "/notes", params=params | {"sort": "asc", "order_by": "created_at"})
+        conversas, sem_conversas = [_conversa({"id": None, "notes": [n]}) for n in resp.json()], True
+    if not sistema:
+        for c in conversas:
+            c["notas"] = [n for n in c["notas"] if not n["sistema"]]
+        conversas = [c for c in conversas if c["notas"]]
+    if so_abertas:
+        conversas = [c for c in conversas if c["resolvida"] is False]
+    if autor:
+        conversas = [c for c in conversas if any(n["autor"] == autor for n in c["notas"])]
+    return {
+        "pagina": params["page"],
+        "proxima_pagina": int(resp.headers["X-Next-Page"]) if resp.headers.get("X-Next-Page") else None,
+        "sem_conversas": sem_conversas,
+        "abertas": sum(1 for c in conversas if c["resolvida"] is False),
+        "conversas": conversas,
+    }
 
 
 @tool
