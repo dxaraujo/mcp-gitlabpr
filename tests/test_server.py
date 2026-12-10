@@ -120,9 +120,34 @@ def test_mesclar(fake):
     fake.routes[("GET", base)] = (200, MR | {"merge_status": "can_be_merged"})
     fake.routes[("PUT", base + "/merge")] = (200, MR | {"state": "merged", "merged_by": {"username": "ana"},
                                                         "merge_commit_sha": "abc"})
+    fake.routes[("GET", f"{API}/projects/g%2Fp")] = (200, {"merge_method": "merge"})
     out = server.gitlab_mesclar_mr(7, sha="f00", remover_origem=True)
     assert json.loads(fake.calls[-1].body) == {"sha": "f00", "should_remove_source_branch": True}
     assert out["estado"] == "merged" and out["mesclado_por"] == "ana" and out["sha_merge"] == "abc"
+    assert out["metodo_merge"] == "merge"
+
+
+def test_mesclar_squash_ff(fake):
+    base = f"{API}/projects/g%2Fp/merge_requests/7"
+    fake.routes[("GET", base)] = (200, MR | {"merge_status": "can_be_merged", "diverged_commits_count": 0})
+    fake.routes[("GET", f"{API}/projects/g%2Fp")] = (200, {"merge_method": "ff", "squash_option": "default_off"})
+    fake.routes[("PUT", base + "/merge")] = (200, MR | {"state": "merged", "squash": True, "squash_commit_sha": "s1",
+                                                        "merge_commit_sha": None})
+    out = server.gitlab_mesclar_mr(7, squash=True, mensagem_squash="FT-031: CSV (!7)")
+    assert json.loads(fake.calls[-1].body) == {"squash": True, "squash_commit_message": "FT-031: CSV (!7)"}
+    assert out["metodo_merge"] == "ff" and out["squash"] is True and out["sha_squash"] == "s1"
+
+
+@pytest.mark.parametrize("projeto, extra, erro", [
+    ({"merge_method": "ff"}, {"diverged_commits_count": 3}, "rebase"),
+    ({"merge_method": "rebase_merge"}, {"diverged_commits_count": 1}, "semi-linear"),
+    ({"merge_method": "merge", "squash_option": "never"}, {}, "squash")])
+def test_mesclar_recusa_projeto(fake, projeto, extra, erro):
+    fake.routes[("GET", f"{API}/projects/g%2Fp/merge_requests/7")] = (200, MR | {"merge_status": "can_be_merged"} | extra)
+    fake.routes[("GET", f"{API}/projects/g%2Fp")] = (200, projeto)
+    with pytest.raises(ValueError, match=erro):
+        server.gitlab_mesclar_mr(7, squash=True)
+    assert not any(c.method == "PUT" for c in fake.calls)
 
 
 @pytest.mark.parametrize("extra, erro", [({"state": "merged"}, "aberto"), ({"work_in_progress": True}, "WIP"),

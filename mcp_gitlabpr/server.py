@@ -372,19 +372,33 @@ def gitlab_criar_mr(titulo: str, destino: str, pasta: str | None = None, url_pro
 
 @tool
 def gitlab_mesclar_mr(iid: int, pasta: str | None = None, url_projeto: str | None = None, sha: str | None = None,
-                      remover_origem: bool | None = None, mensagem: str | None = None) -> dict:
+                      remover_origem: bool | None = None, mensagem: str | None = None, squash: bool | None = None,
+                      mensagem_squash: str | None = None) -> dict:
     """Faz o merge de um merge request aberto do projeto do repositório git em `pasta`. Antes confere que ele não
     está em WIP, não tem conflito e que o GitLab o considera mesclável. sha: o commit aprovado; se a branch recebeu
     commits depois, o GitLab recusa (HTTP 409). remover_origem: apaga a branch de origem (padrão: o que o MR já
-    define). mensagem: do commit de merge."""
-    base = f"/projects/{_projeto(pasta, url_projeto)}/merge_requests/{int(iid)}"
-    mr = get_session().request("GET", base).json()
+    define). mensagem: do commit de merge (o método fast-forward não cria commit de merge e a ignora).
+    squash: junta os commits da branch num só (padrão: o que o MR já define); recusado se o projeto não permite
+    squash. mensagem_squash: a mensagem desse commit. O método de merge é do projeto (merge commit, semi-linear ou
+    fast-forward) e sai em `metodo_merge`; no semi-linear e no fast-forward, a branch atrás do destino é recusada
+    antes do merge: atualize-a por rebase."""
+    proj = _projeto(pasta, url_projeto)
+    base = f"/projects/{proj}/merge_requests/{int(iid)}"
+    mr = get_session().request("GET", base, params={"include_diverged_commits_count": "true"}).json()
     if mr.get("state") != "opened":
         raise ValueError(f"MR !{iid} não está aberto (estado: {mr.get('state')}).")
     if mr.get("work_in_progress"):
         raise ValueError(f"MR !{iid} está em WIP/Draft: tire o prefixo antes do merge.")
     if mr.get("has_conflicts") or mr.get("merge_status") == "cannot_be_merged":
         raise ValueError(f"MR !{iid} tem conflito com {mr.get('target_branch')}: atualize a branch antes do merge.")
+    projeto = get_session().request("GET", f"/projects/{proj}").json()
+    metodo = projeto.get("merge_method") or "merge"
+    if squash and projeto.get("squash_option") == "never":
+        raise ValueError("O projeto não permite squash (Settings → Merge requests → Squash commits: Do not allow).")
+    atras = mr.get("diverged_commits_count")
+    if metodo in ("ff", "rebase_merge") and atras:
+        raise ValueError(f"MR !{iid} está {atras} commit(s) atrás de {mr.get('target_branch')} e o projeto usa "
+                         f"{'fast-forward' if metodo == 'ff' else 'semi-linear'}: atualize a branch por rebase antes do merge.")
     data = {}
     if sha:
         data["sha"] = sha
@@ -392,9 +406,14 @@ def gitlab_mesclar_mr(iid: int, pasta: str | None = None, url_projeto: str | Non
         data["should_remove_source_branch"] = remover_origem
     if mensagem:
         data["merge_commit_message"] = mensagem
+    if squash is not None:
+        data["squash"] = squash
+    if mensagem_squash:
+        data["squash_commit_message"] = mensagem_squash
     mr = get_session().request("PUT", base + "/merge", json=data).json()
     return _resumo(mr) | {"mesclado_por": _login(mr.get("merged_by")), "mesclado_em": mr.get("merged_at"),
-                          "sha_merge": mr.get("merge_commit_sha")}
+                          "sha_merge": mr.get("merge_commit_sha"), "sha_squash": mr.get("squash_commit_sha"),
+                          "squash": mr.get("squash"), "metodo_merge": metodo}
 
 
 def main() -> None:
