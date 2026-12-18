@@ -289,3 +289,41 @@ def test_comentarios_sem_conversas(fake):
     assert out["sem_conversas"] is True and out["abertas"] == 0
     assert [(c["resolvida"], c["notas"][0]["texto"]) for c in out["conversas"]] == [(None, "falta teste")]
     assert "sort=asc" in fake.calls[-1].url
+
+
+@pytest.mark.parametrize("projeto", ["git@gitlab.test:g/front.git", "ssh://git@gitlab.test:2222/g/front.git",
+                                     "https://gitlab.test/g/front.git", "g/front", " /g/front.git "])
+def test_projeto_de_outro_repositorio(fake, projeto):
+    """O workspace é g/p; cada tool vai ao projeto da chamada, e sem `projeto` continua em g/p."""
+    base = f"{API}/projects/g%2Ffront"
+    mr = MR | {"merge_status": "can_be_merged"}
+    fake.routes |= {("GET", base): (200, {"merge_method": "merge"}), ("GET", f"{base}/merge_requests"): (200, [MR]),
+                    ("POST", f"{base}/merge_requests"): (201, MR), ("GET", f"{base}/merge_requests/7"): (200, mr),
+                    ("GET", f"{base}/merge_requests/7/discussions"): (200, []),
+                    ("PUT", f"{base}/merge_requests/7/merge"): (200, MR | {"state": "merged"})}
+    server.gitlab_listar_mrs(projeto=projeto)
+    server.gitlab_obter_mr(7, projeto=projeto)
+    server.gitlab_comentarios_mr(7, projeto=projeto)
+    server.gitlab_criar_mr("t", "dev", origem="feat", projeto=projeto)
+    assert server.gitlab_mesclar_mr(7, projeto=projeto)["estado"] == "merged"
+    assert all(c.url.startswith(base) for c in fake.calls)
+    with pytest.raises(RuntimeError, match="g%2Fp/merge_requests"):
+        server.gitlab_listar_mrs()
+
+
+@pytest.mark.parametrize("projeto, erro", [
+    ("git@outro.test:g/front.git", "não é do GitLab configurado"), ("https://outro.test/g/front", "não é do GitLab"),
+    ("front", "precisa ser o remote"), ("g/../admin", "precisa ser o remote"), ("g/front?x=1", "precisa ser o remote"),
+    ("https://gitlab.test/../x/y", "precisa ser o remote")])
+def test_projeto_recusado(fake, projeto, erro):
+    with pytest.raises(ValueError, match=erro):
+        server.gitlab_listar_mrs(projeto=projeto)
+    assert not fake.calls
+
+
+def test_projeto_pede_origem_e_exclui_url_projeto(fake):
+    with pytest.raises(ValueError, match="`origem`"):
+        server.gitlab_criar_mr("t", "dev", projeto="g/front")
+    with pytest.raises(ValueError, match="não os dois"):
+        server.gitlab_listar_mrs(projeto="g/front", url_projeto="https://gitlab.test/g/p")
+    assert not fake.calls

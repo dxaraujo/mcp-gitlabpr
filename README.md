@@ -50,7 +50,7 @@ uv run mcp dev mcp_gitlabpr/server.py   # MCP Inspector
 
 ## Tools
 
-As tools só trabalham no **projeto do workspace**: não há como consultar outro projeto nem MRs de todos os projetos.
+As tools trabalham num **projeto por chamada**, por padrão o do workspace: não há como consultar MRs de todos os projetos.
 O projeto vem do remote do git (`origin`, ou o primeiro remote; aceita `https://`, `ssh://` e `git@host:`) da `pasta`
 informada, o caminho absoluto da raiz do workspace, e `origem` vem da branch atual dela. O agente deve passar `pasta`
 sempre: o Kiro não inicia o MCP de um power na pasta do workspace, e sem `pasta` vale o cwd do processo. Fora de um
@@ -60,13 +60,19 @@ remote ou da URL precisa ser o de `GITLAB_API_URL`; se não for, a tool recusa. 
 da tela). Autor e responsável são usernames: o MCP os converte em id por `GET /users?username=`, porque a 10.8 só
 filtra por `author_id`/`assignee_id`.
 
+**Produto em vários repositórios.** Toda tool aceita `projeto`: o remote de outro repositório do mesmo GitLab, como está
+na configuração do time (`git@host:grupo/projeto.git`, `ssh://…`, `https://…`), ou só `grupo/projeto`. Ele vale no lugar do
+remote da `pasta`, e o host de uma URL precisa ser o de `GITLAB_API_URL`. O token é um só: precisa ter acesso a todos. No
+`gitlab_criar_mr`, `projeto` pede também `origem`, porque a branch atual da `pasta` é de outro repositório. `projeto` e
+`url_projeto` não vão juntos.
+
 | Tool | Para quê |
 |---|---|
-| `gitlab_listar_mrs(pasta?, url_projeto?, estado=opened, busca?, origem?, destino?, autor?, responsavel?, limite≤100, pagina=1)` | MRs do projeto. Devolve `total`, `proxima_pagina` e os itens resumidos |
-| `gitlab_obter_mr(iid, pasta?, url_projeto?, diffs=false, aprovacao=false)` | Detalhes do MR (descrição, labels, conflitos, merge). Com `diffs`, os arquivos alterados e o diff de cada um, cortado em 4000 caracteres. Com `aprovacao`, quem aprovou (ver abaixo) |
-| `gitlab_comentarios_mr(iid, pasta?, url_projeto?, so_abertas=false, autor?, sistema=false, limite≤100, pagina=1)` | As conversas do MR: se cada uma está resolvida, o arquivo e a linha quando o comentário foi feito no diff, e as notas (autor, data, texto cortado em 2000 caracteres). `so_abertas` traz só o que falta resolver; `sistema` inclui as notas do próprio GitLab |
-| `gitlab_criar_mr(titulo, destino, pasta?, url_projeto?, origem?, descricao?, responsavel?, labels?, remover_origem=true)` | Cria o MR, já com "apagar a branch de origem após o merge" marcado (passe `remover_origem=false` para manter a branch); a branch de origem precisa já estar no GitLab (`git push`). Se já existe um MR aberto entre as mesmas branches, o GitLab responde 409 |
-| `gitlab_mesclar_mr(iid, pasta?, url_projeto?, sha?, remover_origem?, mensagem?, squash?, mensagem_squash?)` | Faz o merge de um MR aberto; recusa antes de chamar o GitLab se ele está em WIP, tem conflito ou não é mesclável. Com `sha`, o GitLab recusa (409) se a branch recebeu commits depois desse commit. Com `squash`, os commits da branch entram como um só, com `mensagem_squash` (GitLab 11.0+; recusado se o projeto não permite squash). Devolve o `metodo_merge` do projeto (`merge`, `rebase_merge` = semi-linear, `ff` = fast-forward); no semi-linear e no fast-forward, recusa antes do merge a branch atrás do destino: atualize-a por rebase |
+| `gitlab_listar_mrs(pasta?, url_projeto?, projeto?, estado=opened, busca?, origem?, destino?, autor?, responsavel?, limite≤100, pagina=1)` | MRs do projeto. Devolve `total`, `proxima_pagina` e os itens resumidos |
+| `gitlab_obter_mr(iid, pasta?, url_projeto?, projeto?, diffs=false, aprovacao=false)` | Detalhes do MR (descrição, labels, conflitos, merge). Com `diffs`, os arquivos alterados e o diff de cada um, cortado em 4000 caracteres. Com `aprovacao`, quem aprovou (ver abaixo) |
+| `gitlab_comentarios_mr(iid, pasta?, url_projeto?, projeto?, so_abertas=false, autor?, sistema=false, limite≤100, pagina=1)` | As conversas do MR: se cada uma está resolvida, o arquivo e a linha quando o comentário foi feito no diff, e as notas (autor, data, texto cortado em 2000 caracteres). `so_abertas` traz só o que falta resolver; `sistema` inclui as notas do próprio GitLab |
+| `gitlab_criar_mr(titulo, destino, pasta?, url_projeto?, projeto?, origem?, descricao?, responsavel?, labels?, remover_origem=true)` | Cria o MR, já com "apagar a branch de origem após o merge" marcado (passe `remover_origem=false` para manter a branch); a branch de origem precisa já estar no GitLab (`git push`). Se já existe um MR aberto entre as mesmas branches, o GitLab responde 409 |
+| `gitlab_mesclar_mr(iid, pasta?, url_projeto?, projeto?, sha?, remover_origem?, mensagem?, squash?, mensagem_squash?)` | Faz o merge de um MR aberto; recusa antes de chamar o GitLab se ele está em WIP, tem conflito ou não é mesclável. Com `sha`, o GitLab recusa (409) se a branch recebeu commits depois desse commit. Com `squash`, os commits da branch entram como um só, com `mensagem_squash` (GitLab 11.0+; recusado se o projeto não permite squash). Devolve o `metodo_merge` do projeto (`merge`, `rebase_merge` = semi-linear, `ff` = fast-forward); no semi-linear e no fast-forward, recusa antes do merge a branch atrás do destino: atualize-a por rebase |
 
 `estado` aceita `opened`, `closed`, `merged` ou `all`.
 

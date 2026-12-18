@@ -4,12 +4,13 @@ API REST v4 com personal access token (header PRIVATE-TOKEN, escopo `api`). Só 
 GitLab CE 10.8: autor e responsável vão por id (`author_username` é de versões novas), resolvidos por username.
 
 Só trabalha no projeto do repositório git do workspace (`pasta`; sem ela, a pasta em que o MCP roda), pelo remote
-origin ou o primeiro remote. Fora de um repositório, a pessoa cola a URL do projeto no GitLab (`url_projeto`). O host
-precisa ser o de GITLAB_API_URL.
+origin ou o primeiro remote, ou no que a chamada disser em `projeto` (o remote de outro repositório do mesmo produto).
+Fora de um repositório, a pessoa cola a URL do projeto no GitLab (`url_projeto`). O host precisa ser o de GITLAB_API_URL.
 """
 from __future__ import annotations
 
 import functools
+import re
 import ssl
 import subprocess
 import threading
@@ -28,7 +29,9 @@ mcp = MCPServer(
     instructions=(
         "Merge requests (MR, o 'PR' do GitLab) só do projeto em que se está trabalhando: ele vem do remote do "
         "repositório git em `pasta` e `origem` vem da branch atual dele. Informe sempre `pasta` com o caminho absoluto "
-        "da raiz do workspace. Se a tool disser que não achou o projeto, peça à pessoa a URL do projeto no GitLab "
+        "da raiz do workspace. Produto em vários repositórios: informe em `projeto` o remote do repositório do MR, como "
+        "está na configuração do projeto (git@host:grupo/projeto.git, https://host/grupo/projeto.git ou "
+        "grupo/projeto); nunca o deduza. Se a tool disser que não achou o projeto, peça à pessoa a URL do projeto no GitLab "
         "(ex.: https://gitlab/grupo/projeto) e informe-a em `url_projeto`; nunca a deduza nem a invente. `iid` é o "
         "número do MR dentro do projeto (o !123 "
         "da tela). Autor e responsável são usernames. Liste com gitlab_listar_mrs, detalhe (e veja os diffs) com "
@@ -145,8 +148,21 @@ def _caminho_remoto(url: str) -> str:
     return path[:-4] if path.endswith(".git") else path
 
 
-def _projeto(pasta: str | None, url_projeto: str | None = None) -> str:
-    """'grupo/projeto' da URL colada pela pessoa ou do remote do git, URL-encoded para o path (grupo%2Fprojeto)."""
+_CAMINHO = re.compile(r"[\w-][\w.-]*(?:/[\w-][\w.-]*)+")  # nenhum trecho começa por ponto: `..` não passa
+
+
+def _projeto(pasta: str | None, url_projeto: str | None = None, projeto: str | None = None) -> str:
+    """'grupo/projeto' do `projeto` da chamada, da URL colada pela pessoa ou do remote do git, URL-encoded para o path
+    (grupo%2Fprojeto)."""
+    if projeto and projeto.strip():
+        if url_projeto:
+            raise ValueError("Informe `projeto` ou `url_projeto`, não os dois.")
+        valor = projeto.strip()
+        caminho = _caminho_remoto(valor) if ":" in valor else valor.strip("/").removesuffix(".git")
+        if not _CAMINHO.fullmatch(caminho):
+            raise ValueError("`projeto` precisa ser o remote do repositório (git@host:grupo/projeto.git ou "
+                             "https://host/grupo/projeto.git) ou grupo/projeto.")
+        return quote(caminho, safe="")
     if url_projeto:
         url = url_projeto.strip()
         if not url.startswith(("https://", "http://")):
@@ -244,9 +260,11 @@ def _conversa(d: dict) -> dict:
 def gitlab_listar_mrs(pasta: str | None = None, url_projeto: str | None = None, estado: str = "opened",
                       busca: str | None = None, origem: str | None = None, destino: str | None = None,
                       autor: str | None = None, responsavel: str | None = None, limite: int = 20,
-                      pagina: int = 1) -> dict:
+                      pagina: int = 1,
+                      projeto: str | None = None) -> dict:
     """Lista merge requests do projeto do repositório git em `pasta` (caminho absoluto da raiz do workspace) ou
-    de `url_projeto` (a URL do projeto no GitLab, colada pela pessoa).
+    de `url_projeto` (a URL do projeto no GitLab, colada pela pessoa), ou de `projeto`, em qualquer tool: o remote de
+    outro repositório do mesmo produto (git@host:grupo/projeto.git, https://… ou grupo/projeto).
 
     estado: opened (padrão), closed, merged ou all. busca: texto no título/descrição.
     origem/destino: branches. autor/responsavel: usernames. limite ≤ 100 por página.
@@ -265,7 +283,7 @@ def gitlab_listar_mrs(pasta: str | None = None, url_projeto: str | None = None, 
         params["author_id"] = _usuario_id(autor)
     if responsavel:
         params["assignee_id"] = _usuario_id(responsavel)
-    resp = get_session().request("GET", f"/projects/{_projeto(pasta, url_projeto)}/merge_requests", params=params)
+    resp = get_session().request("GET", f"/projects/{_projeto(pasta, url_projeto, projeto)}/merge_requests", params=params)
     return {
         "total": int(resp.headers["X-Total"]) if resp.headers.get("X-Total") else None,
         "pagina": params["page"],
@@ -276,13 +294,14 @@ def gitlab_listar_mrs(pasta: str | None = None, url_projeto: str | None = None, 
 
 @tool
 def gitlab_obter_mr(iid: int, pasta: str | None = None, url_projeto: str | None = None, diffs: bool = False,
-                    aprovacao: bool = False) -> dict:
+                    aprovacao: bool = False,
+                    projeto: str | None = None) -> dict:
     """Detalhes de um merge request do projeto do repositório git em `pasta` (descrição, labels, merge).
     Com diffs=True, inclui os arquivos alterados e o diff de cada um (cortado em 4000 caracteres).
     Com aprovacao=True, inclui `aprovacao`: {fonte, aprovado_por: [{usuario, em}], por_outra_pessoa}. fonte `api` é a
     aprovação do GitLab; `reacao` é o 👍 dado no MR, usado quando o GitLab não tem aprovação (CE 10.x). O 👍 do
     próprio autor não conta. `em` só vem na reação: compare com `atualizado_em` para saber se houve commit depois."""
-    base = f"/projects/{_projeto(pasta, url_projeto)}/merge_requests/{int(iid)}"
+    base = f"/projects/{_projeto(pasta, url_projeto, projeto)}/merge_requests/{int(iid)}"
     mr = get_session().request("GET", base + ("/changes" if diffs else "")).json()
     out = _resumo(mr) | {
         "descricao": mr.get("description"),
@@ -309,7 +328,8 @@ def gitlab_obter_mr(iid: int, pasta: str | None = None, url_projeto: str | None 
 
 @tool
 def gitlab_comentarios_mr(iid: int, pasta: str | None = None, url_projeto: str | None = None, so_abertas: bool = False,
-                          autor: str | None = None, sistema: bool = False, limite: int = 50, pagina: int = 1) -> dict:
+                          autor: str | None = None, sistema: bool = False, limite: int = 50, pagina: int = 1,
+                          projeto: str | None = None) -> dict:
     """Conversas (comentários) de um merge request do projeto do repositório git em `pasta`, da mais antiga para a
     mais nova. Cada conversa traz `resolvida` (None quando não é de resolver), `arquivo` e `linha` quando o comentário
     foi feito no diff, e as notas (autor, data, texto cortado em 2000 caracteres).
@@ -319,7 +339,7 @@ def gitlab_comentarios_mr(iid: int, pasta: str | None = None, url_projeto: str |
     limite ≤ 100 conversas por página; os filtros valem dentro da página.
     GitLab anterior à 10.6 não tem conversas: aí vêm os comentários soltos, sem resolução, arquivo nem linha
     (`sem_conversas: true`)."""
-    base = f"/projects/{_projeto(pasta, url_projeto)}/merge_requests/{int(iid)}"
+    base = f"/projects/{_projeto(pasta, url_projeto, projeto)}/merge_requests/{int(iid)}"
     params = {"per_page": max(1, min(limite, LIMITE_TETO)), "page": max(1, pagina)}
     s, sem_conversas = get_session(), False
     try:
@@ -350,14 +370,17 @@ def gitlab_comentarios_mr(iid: int, pasta: str | None = None, url_projeto: str |
 @tool
 def gitlab_criar_mr(titulo: str, destino: str, pasta: str | None = None, url_projeto: str | None = None,
                     origem: str | None = None, descricao: str | None = None, responsavel: str | None = None,
-                    labels: list[str] | None = None, remover_origem: bool = True) -> dict:
+                    labels: list[str] | None = None, remover_origem: bool = True,
+                    projeto: str | None = None) -> dict:
     """Cria um merge request de `origem` (padrão: branch atual do git) para `destino` no projeto do repositório
     git em `pasta`. A branch de origem precisa estar no GitLab (git push). responsavel: username.
-    remover_origem (padrão: sim): o MR já nasce com 'apagar a branch de origem após o merge' marcado; passe False para manter a branch. Falha (HTTP 409) se já existe MR aberto entre as branches."""
+    Com `projeto`, `origem` é obrigatória. remover_origem (padrão: sim): o MR já nasce com 'apagar a branch de origem após o merge' marcado; passe False para manter a branch. Falha (HTTP 409) se já existe MR aberto entre as branches."""
     if not titulo.strip():
         raise ValueError("Informe `titulo`.")
     if url_projeto and not origem:
         raise ValueError("Com `url_projeto`, pergunte ao usuário a branch de origem e informe-a em `origem`.")
+    if projeto and not origem:
+        raise ValueError("Com `projeto`, informe em `origem` a branch daquele repositório.")
     data = {"source_branch": origem or _branch_atual(pasta), "target_branch": destino, "title": titulo,
             "remove_source_branch": remover_origem}
     if descricao:
@@ -366,14 +389,15 @@ def gitlab_criar_mr(titulo: str, destino: str, pasta: str | None = None, url_pro
         data["assignee_id"] = _usuario_id(responsavel)
     if labels:
         data["labels"] = ",".join(labels)
-    mr = get_session().request("POST", f"/projects/{_projeto(pasta, url_projeto)}/merge_requests", json=data).json()
+    mr = get_session().request("POST", f"/projects/{_projeto(pasta, url_projeto, projeto)}/merge_requests", json=data).json()
     return _resumo(mr)
 
 
 @tool
 def gitlab_mesclar_mr(iid: int, pasta: str | None = None, url_projeto: str | None = None, sha: str | None = None,
                       remover_origem: bool | None = None, mensagem: str | None = None, squash: bool | None = None,
-                      mensagem_squash: str | None = None) -> dict:
+                      mensagem_squash: str | None = None,
+                      projeto: str | None = None) -> dict:
     """Faz o merge de um merge request aberto do projeto do repositório git em `pasta`. Antes confere que ele não
     está em WIP, não tem conflito e que o GitLab o considera mesclável. sha: o commit aprovado; se a branch recebeu
     commits depois, o GitLab recusa (HTTP 409). remover_origem: apaga a branch de origem (padrão: o que o MR já
@@ -382,7 +406,7 @@ def gitlab_mesclar_mr(iid: int, pasta: str | None = None, url_projeto: str | Non
     squash. mensagem_squash: a mensagem desse commit. O método de merge é do projeto (merge commit, semi-linear ou
     fast-forward) e sai em `metodo_merge`; no semi-linear e no fast-forward, a branch atrás do destino é recusada
     antes do merge: atualize-a por rebase."""
-    proj = _projeto(pasta, url_projeto)
+    proj = _projeto(pasta, url_projeto, projeto)
     base = f"/projects/{proj}/merge_requests/{int(iid)}"
     mr = get_session().request("GET", base, params={"include_diverged_commits_count": "true"}).json()
     if mr.get("state") != "opened":
@@ -391,9 +415,9 @@ def gitlab_mesclar_mr(iid: int, pasta: str | None = None, url_projeto: str | Non
         raise ValueError(f"MR !{iid} está em WIP/Draft: tire o prefixo antes do merge.")
     if mr.get("has_conflicts") or mr.get("merge_status") == "cannot_be_merged":
         raise ValueError(f"MR !{iid} tem conflito com {mr.get('target_branch')}: atualize a branch antes do merge.")
-    projeto = get_session().request("GET", f"/projects/{proj}").json()
-    metodo = projeto.get("merge_method") or "merge"
-    if squash and projeto.get("squash_option") == "never":
+    dados = get_session().request("GET", f"/projects/{proj}").json()
+    metodo = dados.get("merge_method") or "merge"
+    if squash and dados.get("squash_option") == "never":
         raise ValueError("O projeto não permite squash (Settings → Merge requests → Squash commits: Do not allow).")
     atras = mr.get("diverged_commits_count")
     if metodo in ("ff", "rebase_merge") and atras:
