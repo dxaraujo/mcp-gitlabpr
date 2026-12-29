@@ -1,7 +1,7 @@
 [project]
 name = "mcp-gitlabpr"
-version = "2.3.0"
-description = "MCP server para merge requests do GitLab (API v4, CE 10.8+): listar, obter, ler conversas e aprovação, criar e mesclar, só no projeto do workspace"
+version = "2.4.0"
+description = "MCP server para merge requests do GitLab (API v4, CE 10.8+): listar, obter, ler conversas e aprovação, criar, mesclar e fechar, só no projeto do workspace"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

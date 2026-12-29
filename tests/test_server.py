@@ -160,6 +160,25 @@ def test_mesclar_recusa(fake, extra, erro):
     assert not any(c.method == "PUT" for c in fake.calls)
 
 
+def test_fechar(fake):
+    base = f"{API}/projects/g%2Fp/merge_requests/7"
+    fake.routes[("GET", base)] = (200, MR)
+    fake.routes[("POST", base + "/notes")] = (201, {"id": 1})
+    fake.routes[("PUT", base)] = (200, MR | {"state": "closed", "closed_at": "2026-12-29T10:00:00Z"})
+    out = server.gitlab_fechar_mr(7, comentario=" cancelada: fora do escopo ")
+    assert [(c.method, json.loads(c.body or "null")) for c in fake.calls[1:]] == [
+        ("POST", {"body": "cancelada: fora do escopo"}), ("PUT", {"state_event": "close"})]
+    assert out["estado"] == "closed" and out["fechado_em"] == "2026-12-29T10:00:00Z"
+
+
+@pytest.mark.parametrize("estado", ["merged", "closed"])
+def test_fechar_recusa(fake, estado):
+    fake.routes[("GET", f"{API}/projects/g%2Fp/merge_requests/7")] = (200, MR | {"state": estado})
+    with pytest.raises(ValueError, match="não está aberto"):
+        server.gitlab_fechar_mr(7, comentario="x")
+    assert [c.method for c in fake.calls] == ["GET"]
+
+
 @pytest.mark.parametrize("url", ["https://gitlab.test/g/sub/p.git", "git@gitlab.test:g/sub/p.git",
                                  "ssh://git@gitlab.test:2222/g/sub/p.git", "https://gitlab.test/g/sub/p"])
 def test_caminho_remoto(fake, url):

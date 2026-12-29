@@ -1,6 +1,6 @@
 # mcp-gitlabpr
 
-Servidor MCP para **merge requests** do GitLab (o "PR" do GitLab): listar, obter (com diffs e aprovação), ler as conversas, criar e mesclar. Usa a API REST
+Servidor MCP para **merge requests** do GitLab (o "PR" do GitLab): listar, obter (com diffs e aprovação), ler as conversas, criar, mesclar e fechar. Usa a API REST
 v4 com personal access token e só os parâmetros que já existem na **GitLab CE 10.8**
 ([doc da 10.8.7](https://gitlab.com/gitlab-org/gitlab-foss/-/blob/v10.8.7/doc/api/merge_requests.md)), então também
 funciona em versões mais novas.
@@ -72,6 +72,7 @@ remote da `pasta`, e o host de uma URL precisa ser o de `GITLAB_API_URL`. O toke
 | `gitlab_obter_mr(iid, pasta?, url_projeto?, projeto?, diffs=false, aprovacao=false)` | Detalhes do MR (descrição, labels, conflitos, merge). Com `diffs`, os arquivos alterados e o diff de cada um, cortado em 4000 caracteres. Com `aprovacao`, quem aprovou (ver abaixo) |
 | `gitlab_comentarios_mr(iid, pasta?, url_projeto?, projeto?, so_abertas=false, autor?, sistema=false, limite≤100, pagina=1)` | As conversas do MR: se cada uma está resolvida, o arquivo e a linha quando o comentário foi feito no diff, e as notas (autor, data, texto cortado em 2000 caracteres). `so_abertas` traz só o que falta resolver; `sistema` inclui as notas do próprio GitLab |
 | `gitlab_criar_mr(titulo, destino, pasta?, url_projeto?, projeto?, origem?, descricao?, responsavel?, labels?, remover_origem=true)` | Cria o MR, já com "apagar a branch de origem após o merge" marcado (passe `remover_origem=false` para manter a branch); a branch de origem precisa já estar no GitLab (`git push`). Se já existe um MR aberto entre as mesmas branches, o GitLab responde 409 |
+| `gitlab_fechar_mr(iid, pasta?, url_projeto?, projeto?, comentario?)` | Fecha sem merge um MR aberto, quando o trabalho foi cancelado. Com `comentario`, deixa o motivo no MR antes de fechar. A branch de origem fica: quem a apaga é a pessoa. Recusa o MR que não está aberto |
 | `gitlab_mesclar_mr(iid, pasta?, url_projeto?, projeto?, sha?, remover_origem?, mensagem?, squash?, mensagem_squash?)` | Faz o merge de um MR aberto; recusa antes de chamar o GitLab se ele está em WIP, tem conflito ou não é mesclável. Com `sha`, o GitLab recusa (409) se a branch recebeu commits depois desse commit. Com `squash`, os commits da branch entram como um só, com `mensagem_squash` (GitLab 11.0+; recusado se o projeto não permite squash). Devolve o `metodo_merge` do projeto (`merge`, `rebase_merge` = semi-linear, `ff` = fast-forward); no semi-linear e no fast-forward, recusa antes do merge a branch atrás do destino: atualize-a por rebase |
 
 `estado` aceita `opened`, `closed`, `merged` ou `all`.

@@ -1,4 +1,4 @@
-"""Servidor MCP para merge requests do GitLab: listar, obter (com diffs e aprovação), ler as conversas, criar e mesclar.
+"""Servidor MCP para merge requests do GitLab: listar, obter (com diffs e aprovação), ler as conversas, criar, mesclar e fechar.
 
 API REST v4 com personal access token (header PRIVATE-TOKEN, escopo `api`). Só usa parâmetros que já existem na
 GitLab CE 10.8: autor e responsável vão por id (`author_username` é de versões novas), resolvidos por username.
@@ -35,7 +35,8 @@ mcp = MCPServer(
         "(ex.: https://gitlab/grupo/projeto) e informe-a em `url_projeto`; nunca a deduza nem a invente. `iid` é o "
         "número do MR dentro do projeto (o !123 "
         "da tela). Autor e responsável são usernames. Liste com gitlab_listar_mrs, detalhe (e veja os diffs) com "
-        "gitlab_obter_mr, crie com gitlab_criar_mr e faça o merge com gitlab_mesclar_mr. Comentários do revisor: "
+        "gitlab_obter_mr, crie com gitlab_criar_mr, faça o merge com gitlab_mesclar_mr e feche sem merge (o trabalho cancelado) com "
+        "gitlab_fechar_mr. Comentários do revisor: "
         "gitlab_comentarios_mr (so_abertas=True traz só o que falta resolver, com arquivo e linha). Quem aprovou: "
         "gitlab_obter_mr com aprovacao=True; diga sempre a `fonte` (api = aprovação do GitLab; reacao = 👍 no MR, a "
         "convenção em GitLab sem aprovação) e nunca afirme aprovação com `aprovado_por` vazio."
@@ -438,6 +439,23 @@ def gitlab_mesclar_mr(iid: int, pasta: str | None = None, url_projeto: str | Non
     return _resumo(mr) | {"mesclado_por": _login(mr.get("merged_by")), "mesclado_em": mr.get("merged_at"),
                           "sha_merge": mr.get("merge_commit_sha"), "sha_squash": mr.get("squash_commit_sha"),
                           "squash": mr.get("squash"), "metodo_merge": metodo}
+
+
+@tool
+def gitlab_fechar_mr(iid: int, pasta: str | None = None, url_projeto: str | None = None, comentario: str | None = None,
+                     projeto: str | None = None) -> dict:
+    """Fecha, sem merge, um merge request aberto do projeto do repositório git em `pasta`: o trabalho foi cancelado.
+    comentario: deixado no MR antes de fechar (o motivo). A branch de origem fica: quem a apaga é a pessoa. Recusa o MR
+    que não está aberto."""
+    proj = _projeto(pasta, url_projeto, projeto)
+    base = f"/projects/{proj}/merge_requests/{int(iid)}"
+    mr = get_session().request("GET", base).json()
+    if mr.get("state") != "opened":
+        raise ValueError(f"MR !{iid} não está aberto (estado: {mr.get('state')}).")
+    if comentario and comentario.strip():
+        get_session().request("POST", base + "/notes", json={"body": comentario.strip()})
+    mr = get_session().request("PUT", base, json={"state_event": "close"}).json()
+    return _resumo(mr) | {"fechado_em": mr.get("closed_at") or mr.get("updated_at")}
 
 
 def main() -> None:
